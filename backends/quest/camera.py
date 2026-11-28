@@ -154,7 +154,7 @@ class FrameReceiver:
             if not raw:self.client.close();self.client=None;raise EOFError('Camera owner disconnected')
             if flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC) or len(raw)!=216 or len(fds)!=1:raise ValueError('Truncated/missing shared frame')
             magic,version,size,kind,seq,sent=struct.unpack_from('<IIIIQQ',raw)
-            if (magic,version,size,kind)!=(0x43494e41,3,216,2) or seq<=self.last_sequence:raise ValueError('Bad frame ABI/sequence')
+            if (magic,version,size,kind)!=(0x43494e41,4,216,2) or seq<=self.last_sequence:raise ValueError('Bad frame ABI/sequence')
             if not 0<=receive-sent<=100_000_000:raise ValueError('Stale shared frame')
             width,height,stride,frame0,frame1,valid=struct.unpack_from('<6I',raw,32)
             if (width,height,stride)!=(640,480,1280) or valid&7!=7:raise ValueError('Image/QCFT/head pose validity missing')

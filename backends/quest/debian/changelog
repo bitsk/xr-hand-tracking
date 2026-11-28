@@ -1,3 +1,9 @@
+xr-hand-backend-quest-dsp (0.1.6) unstable; urgency=medium
+
+  * Consume the updated camera transport version with complete hand images.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 02:55:45 +0800
+
 xr-hand-backend-quest-dsp (0.1.5) unstable; urgency=medium
 
   * Consume real native historical HMD samples on either side of the camera
