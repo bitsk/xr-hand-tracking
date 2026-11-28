@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(xr_hand_backend_quest_dsp VERSION 0.1.0 LANGUAGES CXX)
+project(xr_hand_backend_quest_dsp VERSION 0.1.7 LANGUAGES CXX)
 include(GNUInstallDirs)
 add_library(xr-quest-hand-client SHARED dsp_client.cpp)
 option(XR_QUEST_DIAGNOSTIC_INNER_LOG "Use the separately verified private-PD legacy log bridge" OFF)

@@ -205,6 +205,36 @@ class DPEHostStages:
         result={'joint_angles':angles,'wrist_xfs':wrist,'landmark_uncertainty_sigmas':np.maximum(np.logaddexp(np.float32(0),raw['landmark_uncertainty_sigmas']),np.float32(1e-5)),'hand_existence':raw['hand_existence'].copy()}
         if 'skel_scales' in raw:result['skel_scales']=np.exp(raw['skel_scales'])
         return result
+    def confidence(self,decoded,valid_multi_view,exist_threshold=.5):
+        """Quest compiled-default DPE confidence, separate from hand presence.
+
+        Firmware 45e8ca07: ELF 0x145c150 initializes tracker parameters at
+        DPEConfig+0x60; 0x179a910 calibrates sigmas and computes confidences;
+        0x18ceed0 publishes presence independently using hand existence.
+        Addresses here are ELF virtual addresses, before a loader image base.
+        Runtime server overrides and downstream smoothing are not recovered.
+        """
+        multi=np.asarray(valid_multi_view,bool).reshape(2)
+        profiles=['MultiV_GT_SKEL' if v else 'SingleV_GT_SKEL' for v in multi]
+        scales=np.array([self.meta['attributes_msgpack']['sigma_scales'][p][:21] for p in profiles],np.float32)
+        sigmas=np.asarray(decoded['landmark_uncertainty_sigmas'],np.float32)
+        if sigmas.shape!=(2,21) or not np.isfinite(sigmas).all():raise ValueError('Invalid landmark uncertainty')
+        calibrated=np.where(sigmas<np.finfo(np.float32).max,sigmas*scales,np.finfo(np.float32).max)
+        # Native defaults: useLocalConfidence=true, localSigmaThreshold=-.29,
+        # fingertipSigmaThreshold=.035, minReliablePoseConfidence=.1.
+        weighted=calibrated[:,0]*np.float32(1.1)+calibrated[:,1]*np.float32(1.1)
+        for i in (2,3,4):weighted=weighted+calibrated[:,i]
+        hand=sigmoid((weighted+np.float32(-.29))*np.float32(-45))
+        fingers=np.where(calibrated[:,:5]==np.finfo(np.float32).max,np.float32(-1),sigmoid((np.float32(.035)-calibrated[:,:5])*np.float32(300)))
+        existence=np.asarray(decoded['hand_existence'],np.float32)
+        # A hidden fingertip is not a veto on a present hand. The native
+        # existence gate and high-confidence all-finger gate are distinct.
+        present=np.where(existence==np.float32(-1),hand>np.float32(.5),existence>np.float32(exist_threshold))
+        return {'sigma_profiles':profiles,'calibrated_sigmas':calibrated,
+                'hand_confidence':hand,'finger_confidences':fingers,
+                'present':present,'reliable_pose':present&(hand>np.float32(.1)),
+                'all_fingers_confident':present&(hand>=np.float32(.5))&np.all(fingers>=np.float32(.5),axis=1),
+                'policy':'Quest compiled defaults; runtime overrides and smoothing unverified'}
     def skin(self,angles,wrist_xfs,right_hands=None,axes=None,positions=None):
         """Original defaultProfile 17-frame linear blend skinning in meters.
 

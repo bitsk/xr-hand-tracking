@@ -52,7 +52,7 @@ def rois_from_detection(centers,radii,confidence):
    cx,cy=centers[slot,hand];r=float(radii[slot,hand]);score=float(confidence[slot,hand])
    if np.isfinite([cx,cy,r,score]).all() and score>=a.detect_threshold and 5<=r<=600 and -r<cx<640+r and -r<cy<480+r:
     choices.append((score,slot,[float(cx-r),float(cy-r),float(cx+r),float(cy+r)]))
-  choices.sort(reverse=True);active[hand]=len(choices)>=2
+  choices.sort(reverse=True);active[hand]=bool(choices)
   if active[hand]:selection=choices[:2]
   else:
    # Static batch has two hands. Inactive slots still contain real camera
@@ -71,6 +71,18 @@ def recursive_rois(points,frame,previous_detection,active):
   world=points[hand];ref=world@reference_from_world[:3,:3].T+reference_from_world[:3,3]
   for rec in previous_detection[hand]:out.append({'hand':hand,'slot':rec['slot'],'points_reference':ref.tolist()})
  return out
+
+def refresh_rois(centers,radii,confidence,points,frame,previous_detection,tracked):
+ """Reacquire from detections without vetoing current-image recurrent crops."""
+ new_rois,detected,new_detection=rois_from_detection(centers,radii,confidence)
+ tracked_rois=recursive_rois(points,frame,previous_detection,tracked) if points is not None and previous_detection is not None else []
+ rois=[];detection={};active=detected.copy()
+ for hand in (0,1):
+  carry=not detected[hand] and tracked[hand] and bool(tracked_rois)
+  active[hand]|=carry
+  rois.extend(r for r in (tracked_rois if carry else new_rois) if r['hand']==hand)
+  detection[hand]=previous_detection[hand] if carry else new_detection[hand]
+ return rois,active,detection,detected
 
 print(json.dumps({'kind':'listener_ready','camera_socket':a.camera_socket,'output':str(a.output)}),flush=True)
 signal.signal(signal.SIGTERM,lambda *_:stop.set());signal.signal(signal.SIGINT,lambda *_:stop.set())
@@ -97,7 +109,7 @@ try:
    if not 0<=now_boot-exposure<=250_000_000:
     memory[:]=0;use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9
     base.update(hands=[{'hand':h,'valid':False,'reason':'stale_camera_group'} for h in [0,1]]);log.write(json.dumps(safe(base))+'\n');log.flush();continue
-   detected_this_frame=False;detector_start=time.monotonic_ns()
+   detected_this_frame=False;current_detection=np.zeros(2,bool);detector_start=time.monotonic_ns()
    if manual_rois is not None and (detection is None or a.compute_only):
     rois=manual_rois;active[:]=True;detection={h:[{'slot':x['slot'],'bbox':x['bbox'],'score':None,'source':'human_observed_roi'} for x in manual_rois if x['hand']==h] for h in [0,1]};last_detection=time.monotonic()
    elif manual_rois is None and (time.monotonic()-last_detection>a.detector_period or not active.any()):
@@ -107,38 +119,47 @@ try:
      (a.output/'first-detector-input.u8').write_bytes(pixels.tobytes());(a.output/'first-detector-input.json').write_text(json.dumps(safe(base),indent=2)+'\n')
     det=dsp.detector(pixels,sequence=f.sequence,exposure_ns=exposure_mono)
     values=np.frombuffer(det.data,'<f4');centers=values[:16].reshape(4,2,2);radii=values[16:24].reshape(4,2);conf=values[24:32].reshape(4,2)
-    rois,active,detection=rois_from_detection(centers,radii,conf);last_detection=time.monotonic();base['detector']=dict(det.telemetry(),centers=centers,radii=radii,confidence=conf);use_memory&=active
+    # Detection reacquires lost hands; it is not a veto on a current-frame
+    # recurrent pose. A missed re-detection must not discard a tracked hand
+    # before the original existence head sees its new image crops.
+    rois,active,detection,current_detection=refresh_rois(centers,radii,conf,landmarks,f,detection,use_memory)
+    last_detection=time.monotonic();base['detector']=dict(det.telemetry(),centers=centers,radii=radii,confidence=conf);use_memory&=active
     if a.save_every and count%a.save_every==0:
      for slot,image in enumerate(f.images):(a.output/f'frame-{count:05d}.slot{slot}.y8').write_bytes(image.tobytes())
    elif landmarks is not None:
     rois=recursive_rois(landmarks,f,detection,active)
     if manual_rois is not None:rois=[r for r in rois if active[r['hand']]]+[r for r in manual_rois if not active[r['hand']]]
    geometry_start=time.monotonic_ns();base['detector_elapsed_ms']=(geometry_start-detector_start)/1e6 if detected_this_frame else 0.;base['detector_age_ms']=(time.monotonic()-last_detection)*1000;base['independent_detection_this_frame']=detected_this_frame
-   base['detected_hands']=active.copy() if manual_rois is None else None;base['initializer']='automatic_DETV62' if manual_rois is None else 'human_observed_roi';base['manual_initializer']=manual_document if manual_rois is not None and count==0 else None
+   view_counts=np.array([len({r['slot'] for r in rois if r['hand']==h}) for h in (0,1)])
+   valid_multi_view=(view_counts==2)&active
+   base['detected_hands']=current_detection if detected_this_frame else None;base['tracking_candidates']=active.copy();base['view_counts']=view_counts;base['valid_multi_view']=valid_multi_view;base['initializer']='automatic_DETV62' if manual_rois is None else 'human_observed_roi';base['manual_initializer']=manual_document if manual_rois is not None and count==0 else None
    base['inactive_computational_exercise']=bool(a.exercise_inactive and not active.any())
    if not active.any() and not a.exercise_inactive and manual_rois is None:
-    use_memory[:]=False;memory[:]=0;base.update(hands=[{'hand':h,'valid':False,'reason':'no_stereo_detection'} for h in [0,1]])
+    use_memory[:]=False;memory[:]=0;base.update(hands=[{'hand':h,'valid':False,'reason':'no_detection_or_tracked_crop'} for h in [0,1]])
     emitted=time.clock_gettime_ns(time.CLOCK_BOOTTIME);base['exposure_to_status_ms']=(emitted-exposure)/1e6;log.write(json.dumps(safe(base))+'\n');log.flush();count+=1;continue
    try:
     crops,crop_records=prepare_crops(f,cal,rois);K,E=model_camera_geometry(f,cal,crop_records);g=model_geometry(K,E,previous_e,use_memory);mem=prepare_temporal_memory(memory,g);pre_end=time.monotonic_ns()
     back=dsp.backbone(crops,sequence=f.sequence,exposure_ns=exposure_mono);bridge_start=time.monotonic_ns();q,context=host.prepare_fusion(back.data,g['T_camera_image'],g['T_canonical_image']);bridge_end=time.monotonic_ns()
-    fused=dsp.fusion(q,sequence=f.sequence,exposure_ns=exposure_mono);head_start=time.monotonic_ns();raw=host.finish(fused.data,context,g['T_camera0_canonical'],(np.ones(2,bool) if manual_rois is not None else active),g['T_curFrame_prevFrame'],mem);decoded=host.decode(raw);wrist=recover_world_wrist(decoded['wrist_xfs'],g['T_world_left_camera0'],[False,True]);skinned=host.skin(decoded['joint_angles'],wrist,[False,True]);landmarks=skinned['landmarks'];head_end=time.monotonic_ns();memory=raw['rnn_mem_features'];previous_e=g['world_to_camera0'];hands=[]
+    fused=dsp.fusion(q,sequence=f.sequence,exposure_ns=exposure_mono);head_start=time.monotonic_ns();raw=host.finish(fused.data,context,g['T_camera0_canonical'],valid_multi_view,g['T_curFrame_prevFrame'],mem);decoded=host.decode(raw);wrist=recover_world_wrist(decoded['wrist_xfs'],g['T_world_left_camera0'],[False,True]);skinned=host.skin(decoded['joint_angles'],wrist,[False,True]);landmarks=skinned['landmarks'];head_end=time.monotonic_ns();memory=raw['rnn_mem_features'];previous_e=g['world_to_camera0'];hands=[]
+    confidence=host.confidence(decoded,valid_multi_view,a.exist_threshold)
     for hand in [0,1]:
      reasons=['compute_only_no_hand_validation'] if a.compute_only else []
-     if not active[hand] and manual_rois is None:reasons.append('no_stereo_detection')
+     if not active[hand] and manual_rois is None:reasons.append('no_detection_or_tracked_crop')
      if manual_rois is not None and not active[hand] and time.monotonic()-last_detection>10:reasons.append('manual_initializer_expired')
      existence=float(raw['hand_existence'][hand]);visibility=raw['encoder_visibility_prediction'][hand*2:hand*2+2].reshape(-1);repro=[]
      if not all(np.isfinite(x).all() for x in [existence,visibility,wrist[hand],landmarks[hand],decoded['joint_angles'][hand],decoded['landmark_uncertainty_sigmas'][hand]]):reasons.append('nonfinite_candidate')
-     if existence<a.exist_threshold:reasons.append('low_hand_existence')
+     if not confidence['present'][hand]:reasons.append('low_hand_existence')
      if time.clock_gettime_ns(time.CLOCK_BOOTTIME)-exposure>250_000_000:reasons.append('output_exceeded_source_expiry')
      world_from_ref=f.world_from_body@cal.body_from_reference;ref=landmarks[hand]@rigid_inverse(world_from_ref)[:3,:3].T+rigid_inverse(world_from_ref)[:3,3]
      for rec in detection[hand]:
       cam=cal.cameras[rec['slot']];pt=ref@cam.camera_from_reference[:3,:3].T+cam.camera_from_reference[:3,3];uv=cam.project(pt);box=rec['bbox'];margin=max(box[2]-box[0],box[3]-box[1])*.4
       inside=(pt[:,2]>0)&(uv[:,0]>=box[0]-margin)&(uv[:,0]<=box[2]+margin)&(uv[:,1]>=box[1]-margin)&(uv[:,1]<=box[3]+margin)
-      repro.append({'slot':rec['slot'],'inside_expanded_detector_box_fraction':float(inside.mean()),'independent_current_detection':detected_this_frame,'min_depth_m':float(pt[:,2].min()),'image_landmarks':uv})
-     if any(x['min_depth_m']<=.03 or x['min_depth_m']>2.5 or (detected_this_frame and x['inside_expanded_detector_box_fraction']<.8) for x in repro):reasons.append('geometry_detection_inconsistent')
+      repro.append({'slot':rec['slot'],'inside_expanded_detector_box_fraction':float(inside.mean()),'independent_current_detection':bool(current_detection[hand]),'min_depth_m':float(pt[:,2].min()),'image_landmarks':uv})
+     # Keep reprojection diagnostics, but do not reject the whole hand using
+     # an invented 80% landmark-in-box or fingertip depth-range threshold.
+     # Quest publishes presence from existence, separately from finger quality.
      valid=not reasons;use_memory[hand]=valid;active[hand]=valid
-     hands.append({'hand':hand,'valid':valid,'validity_scope':('human observed initializer, learned existence and geometry gates' if manual_rois is not None else 'research detector/existence/geometric consistency, not Quest native policy'),'reasons':reasons,'hand_existence':existence,'joint_limit_violations':int(np.sum((decoded['joint_angles'][hand]<host.w['joint_limits'][:,0])|(decoded['joint_angles'][hand]>host.w['joint_limits'][:,1]))),'encoder_visibility':visibility,'wrist_world':wrist[hand],'joint_angles':decoded['joint_angles'][hand],'landmarks_world_m':landmarks[hand],'landmark_order':skinned['landmark_order'],'uncertainty':decoded['landmark_uncertainty_sigmas'][hand],'reprojection':repro})
+     hands.append({'hand':hand,'valid':valid,'validity_scope':'current image DPE existence gate; Quest compiled-default confidence, private smoothing unverified','reasons':reasons,'hand_existence':existence,'hand_confidence':confidence['hand_confidence'][hand],'finger_confidences':confidence['finger_confidences'][hand],'sigma_profile':confidence['sigma_profiles'][hand],'calibrated_uncertainty':confidence['calibrated_sigmas'][hand],'reliable_pose':confidence['reliable_pose'][hand],'all_fingers_confident':confidence['all_fingers_confident'][hand],'joint_limit_violations':int(np.sum((decoded['joint_angles'][hand]<host.w['joint_limits'][:,0])|(decoded['joint_angles'][hand]>host.w['joint_limits'][:,1]))),'encoder_visibility':visibility,'wrist_world':wrist[hand],'joint_angles':decoded['joint_angles'][hand],'landmarks_world_m':landmarks[hand],'landmark_order':skinned['landmark_order'],'uncertainty':decoded['landmark_uncertainty_sigmas'][hand],'reprojection':repro})
     emit_boot=time.clock_gettime_ns(time.CLOCK_BOOTTIME);e2e=(emit_boot-exposure)/1e6;phase_latencies.append(e2e)
     base.update(crop_records=crop_records,geometry_canonical_focal=g['canonical_focal_length'],geometry_focal_original_binary_verified=g['canonical_focal_original_binary_verified'],ftl_affine_direction_original_binary_verified=g['ftl_affine_direction_original_binary_verified'],private_nimble_numeric_equivalence=g['private_nimble_numeric_equivalence'],backbone=back.telemetry(),fusion=fused.telemetry(),hands=hands,timing={'geometry_preprocess_ms':(pre_end-geometry_start)/1e6,'detector_ms':base['detector_elapsed_ms'],'feature_bridge_ms':(bridge_end-bridge_start)/1e6,'host_neural_and_decode_ms':(head_end-head_start)/1e6,'exposure_to_decoded_output_ms':e2e,'processing_ms':(head_end-frame_start)/1e6,'decoded_boottime_ns':emit_boot,'clock_scope':'QCFT software exposure-start formula to CLOCK_BOOTTIME decode completion, not optical motion-to-photon'})
     if a.save_every and count%a.save_every==0:

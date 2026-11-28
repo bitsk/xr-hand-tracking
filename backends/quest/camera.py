@@ -248,12 +248,17 @@ def warp_crop(image,camera,intrinsics,crop_from_reference,*,size=96):
 
 def prepare_crops(frame,calibration,rois):
     """rois=[{hand:0|1,slot:0..3,points_reference:Nx3,angle_deg?:...},...]."""
-    if len(rois)!=4:raise ValueError('This recovered DSP graph requires four real crops (two views per hand)')
     records=[];crops=[]
     for hand in (0,1):
         hand_rois=[r for r in rois if r['hand']==hand]
-        if len(hand_rois)!=2 or len({r['slot'] for r in hand_rois})!=2:raise ValueError('Two distinct real camera views are required per hand')
-        for roi in sorted(hand_rois,key=lambda r:r['slot']):
+        if len(hand_rois) not in (1,2) or len({r['slot'] for r in hand_rois})!=len(hand_rois):raise ValueError('Expected one or two distinct real camera views per hand')
+        # The serialized model selects singlev_features when valid_multi_view=0.
+        # Pad the fixed DSP batch with the same real crop, never call it stereo.
+        # Preserve stable stereo camera order (native compiled default disables
+        # visibility reordering). A single surviving view becomes camera0;
+        # model_geometry carries the actual reference change into temporal FTL.
+        ordered=sorted(hand_rois,key=lambda r:r['slot'])
+        for roi in ordered if len(ordered)==2 else ordered*2:
             cam=calibration.cameras[roi['slot']]
             generate=crop_from_bbox if 'bbox' in roi else crop_from_landmarks
             support=roi['bbox'] if 'bbox' in roi else roi['points_reference']
