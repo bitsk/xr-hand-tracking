@@ -7,8 +7,8 @@ ELF 0x173db70 packs the feature ring, 0x173b6c0 applies softmax, and
 0x1737150 selects a changed top event above 0.3333. The history is initially
 zero, rather than copies of the first observed hand.
 
-PinchStart/PinchEnd drive a held desktop action below. That action latch and
-release on source loss are system integration, not a recovered Quest
+PinchStart/PinchEnd drive a held desktop action only when explicitly allowed.
+That action latch and release on source loss are system integration, not a recovered Quest
 HeuristicsDetector implementation. MGV30MG does not classify a fist/grab.
 """
 from pathlib import Path
@@ -38,16 +38,18 @@ class Microgesture:
         self.count = np.zeros(2, np.uint64)
         self.previous_event = np.full(2, 255, np.uint8)
         self.pinching = np.zeros(2, bool)
-        self.active = np.zeros(2, bool)
+        self.available = np.zeros(2, bool)
         self.index = 0
         self.pending = False
+        self.warmup_count = 0
 
     def reset(self, mask=None):
         """Clear learned history and desktop actions for the specified hands.
 
-        A whole reset matches the native zero-history reset. Independently
-        clearing a lost hand is required by this service's fixed two-row DSP
-        batch: the other hand keeps its real, continuously observed history.
+        Zero-filling learned history follows the native core reset. Clearing
+        outer event/action/warmup state on a source change belongs to this
+        service. Independently clearing a hand without a current model
+        observation keeps the other fixed DSP row's actual history intact.
         """
         selected = np.ones(2, bool) if mask is None else np.asarray(mask, bool)
         if selected.shape != (2,):
@@ -57,23 +59,26 @@ class Microgesture:
         self.count[selected] = 0
         self.previous_event[selected] = 255
         self.pinching[selected] = False
-        self.active[selected] = False
+        self.available[selected] = False
         if selected.all():
             self.index = 0
             self.pending = False
+            self.warmup_count = 0
 
-    def prepare(self, joint_angles, mv_img_features, active):
+    def prepare(self, joint_angles, mv_img_features, available):
         """Append one actual observation and return oldest-to-newest inputs.
 
         joint_angles retains the original DPE order. The native pose layout
         has quaternion/translation/padding followed by these angles; its
         double offset 0x40 is angle zero. MGV30MG consumes the first eight.
         Image features are the original DPE mv_img_features, without scaling.
+        available identifies a current finite model observation, not hand
+        existence or confidence. Low confidence does not erase learned history.
         This operation does not invent observations or resample timestamps.
         """
         angles = np.asarray(joint_angles, np.float32)
         features = np.asarray(mv_img_features, np.float32)
-        selected = np.asarray(active, bool)
+        selected = np.asarray(available, bool)
         if (angles.ndim != 2 or angles.shape[0] != 2 or angles.shape[1] < 8 or
                 features.shape not in ((2, 128), (2, 128, 1, 1)) or
                 selected.shape != (2,)):
@@ -89,7 +94,7 @@ class Microgesture:
         self.image[selected, :, 0, self.index] = features[selected]
         self.count[selected] += 1
         self.index = (self.index + 1) % HISTORY
-        self.active[:] = selected
+        self.available[:] = selected
         self.pending = True
         order = (np.arange(HISTORY) + self.index) % HISTORY
         return (np.ascontiguousarray(self.ja[..., order]),
@@ -108,39 +113,57 @@ class Microgesture:
         probabilities /= probabilities.sum(axis=1, keepdims=True)
         return logits, probabilities
 
-    def finish(self, core):
+    def finish(self, core, *, action_allowed):
         """Return native event pulses and the system's held pinch action.
 
-        The native tracker constructor ELF 0x17364e0 initializes the warmup
-        limit and counter to zero. There is no additional 169-frame wait.
-        Runtime overrides and the optional native heuristic path are distinct
-        from this original seven-event model.
+        The native tracker constructor ELF 0x17364e0 sets the warmup count
+        limit to the configured hand count (two here), incremented once per
+        hand in the run loop. Both selections in the first group are suppressed;
+        subsequent groups run normally. There is no 169-frame wait.
+        The DPE configuration compiled defaults disable the optional native
+        heuristic modes; runtime server overrides are not recovered. The native tracker accepts a
+        confidence record but does not read it in this path. action_allowed
+        only suppresses the system action: history and native event selection
+        continue for every available current model observation.
         """
         if not self.pending:
             raise RuntimeError('No prepared MGV30MG observation')
+        allowed = np.asarray(action_allowed, bool)
+        if allowed.shape != (2,):
+            raise ValueError('Expected two hand action flags')
+        allowed = allowed & self.available
         logits, probabilities = self.head(core)
         top = np.argmax(probabilities, axis=1)
         scores = probabilities[np.arange(2), top]
         candidate = np.where(scores > np.float32(.3333), top, 0).astype(np.uint8)
         results = []
         for hand in (0, 1):
-            valid = bool(self.active[hand])
-            event = int(candidate[hand]) if valid and candidate[hand] != self.previous_event[hand] else 0
-            if valid:
-                self.previous_event[hand] = candidate[hand]
-                if event == 6:
+            current = bool(self.available[hand])
+            warming_up = self.warmup_count < 2
+            if warming_up:
+                self.warmup_count += 1
+            selected = 0 if warming_up else int(candidate[hand])
+            event = selected if current and selected != self.previous_event[hand] else 0
+            if current:
+                self.previous_event[hand] = selected
+            action_event = event if allowed[hand] else 0
+            if allowed[hand]:
+                if action_event == 6:
                     self.pinching[hand] = True
-                elif event == 7:
+                elif action_event == 7:
                     self.pinching[hand] = False
             else:
                 self.pinching[hand] = False
             results.append({
-                'hand': hand, 'active': valid, 'history_samples': int(self.count[hand]),
-                'history_capacity': HISTORY, 'event': event,
+                'hand': hand, 'available': current, 'action_allowed': bool(allowed[hand]),
+                'history_samples': int(self.count[hand]),
+                'history_capacity': HISTORY, 'event': event, 'action_event': action_event,
                 'event_name': GESTURES[event],
-                'top_class': int(top[hand]) if valid else 255,
-                'selected_class': int(candidate[hand]) if valid else 255,
-                'event_confidence': float(scores[hand]) if valid else 0.,
+                'top_class': int(top[hand]) if current else 255,
+                'selected_class': selected if current else 255,
+                'warming_up': warming_up,
+                'event_confidence': float(scores[hand]) if current and not warming_up else 0.,
+                'raw_top1_probability': float(scores[hand]) if current else 0.,
                 'probabilities': probabilities[hand].tolist(),
                 'logits': logits[hand].tolist(), 'pinching': bool(self.pinching[hand]),
                 'pinch_action_source': 'original learned start/end events; system action latch',

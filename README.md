@@ -22,9 +22,9 @@ ARM 执行原 FP32 头与几何解码。不使用 Mercury。
 MGV30MG 的 169 帧零填充历史包含原 DPE 前八个关节角和 128 维图像特征，
 不插帧或复制首帧。Hexagon 执行原 51 节点/342 常量图，ARM 使用原 64→8
 Linear 权重和 softmax。按原版 0.3333 阈值及重复事件抑制输出滑动、轻触、
-PinchStart/PinchEnd；不强制等满 169 帧。捏合起止驱动现有桌面的保持动作，
-源丢失独立释放每手；抓握仍使用几何弯曲分数。可选私有 HeuristicsDetector
-与应用级动作锁不是同一层，不能据此宣称整套 Quest 交互策略完全等价。
+PinchStart/PinchEnd；双手首次输出按原版 warmup 抑制，不强制等满 169 帧。捏合起止驱动现有桌面的保持动作，
+源丢失独立释放每手；抓握仍使用几何弯曲分数。原 DPEConfig 编译默认关闭的 HeuristicsDetector 未额外启用；
+运行时配置覆盖及应用级动作锁仍与整套 Quest 交互策略有所区别。
 
 `xr-device-io` / `xr-head-tracking` 保持唯一相机和 IMU 所有权。
 本服务只收匹配曝光阶段的只读 memfd，输出手姿态和手势，不打开相机。

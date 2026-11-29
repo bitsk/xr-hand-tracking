@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Confidence conversion recovered from the shipped Quest DPE path.
 
 ELF VA 0x1764490, instructions 0x1764650..0x17647cc; its caller at

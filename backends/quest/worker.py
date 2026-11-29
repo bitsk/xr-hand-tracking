@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Real shared-camera -> original-weight Hexagon delegates -> skeletal candidates.
 
-No sensor ownership, Mercury, made-up hand poses or image replay. Candidate
-validity is an explicit research policy, not recovered Quest native confidence.
+No sensor ownership, Mercury, made-up hand poses or image replay. Presence and confidence follow the recovered DPE boundary; optical calibration
+and full private nimble numerical equivalence remain separate validation tasks.
 """
 import argparse,dataclasses,json,os,threading,time,traceback,signal
 from xr_hand.publisher import Publisher
@@ -163,9 +163,9 @@ try:
      # Quest publishes presence from existence, separately from finger quality.
      valid=not reasons;use_memory[hand]=valid;active[hand]=valid
      hands.append({'hand':hand,'valid':valid,'validity_scope':'current image DPE existence gate; Quest compiled-default confidence and native output conversion','reasons':reasons,'hand_existence':existence,'hand_confidence':public_confidence['hand_confidence'][hand],'finger_confidences':public_confidence['finger_confidences'][hand],'raw_hand_confidence':public_confidence['raw_hand_confidence'][hand],'raw_finger_confidences':public_confidence['raw_finger_confidences'][hand],'smoothed_hand_confidence':public_confidence['smoothed_hand_confidence'][hand],'smoothed_finger_confidences':public_confidence['smoothed_finger_confidences'][hand],'confidence_conversion':'native thresholded DPE output; smoothed fields copy this frame','sigma_profile':confidence['sigma_profiles'][hand],'calibrated_uncertainty':confidence['calibrated_sigmas'][hand],'reliable_pose':confidence['reliable_pose'][hand],'all_fingers_confident':confidence['all_fingers_confident'][hand],'joint_limit_violations':int(np.sum((decoded['joint_angles'][hand]<host.w['joint_limits'][:,0])|(decoded['joint_angles'][hand]>host.w['joint_limits'][:,1]))),'encoder_visibility':visibility,'wrist_world':wrist[hand],'joint_angles':decoded['joint_angles'][hand],'landmarks_world_m':landmarks[hand],'landmark_order':skinned['landmark_order'],'uncertainty':decoded['landmark_uncertainty_sigmas'][hand],'reprojection':repro})
-    mg_start=time.monotonic_ns();ja,image=microgestures.prepare(raw['joint_angles'],raw['mv_img_features'],active)
+    mg_start=time.monotonic_ns();mg_available=np.isfinite(raw['joint_angles'][:,:8]).all(axis=1)&np.isfinite(raw['mv_img_features']).reshape(2,-1).all(axis=1);ja,image=microgestures.prepare(raw['joint_angles'],raw['mv_img_features'],mg_available)
     mg_result=dsp.microgesture(ja.tobytes()+image.tobytes(),sequence=f.sequence,exposure_ns=exposure_mono)
-    mg_items=microgestures.finish(np.frombuffer(mg_result.data,'<f4').reshape(2,64,1,1))
+    mg_items=microgestures.finish(np.frombuffer(mg_result.data,'<f4').reshape(2,64,1,1),action_allowed=active)
     for hand in (0,1):hands[hand]['microgesture']=mg_items[hand]
     base['microgesture']=dict(mg_result.telemetry(),host_and_rpc_ms=(time.monotonic_ns()-mg_start)/1e6,history_capacity=169)
     emit_boot=time.clock_gettime_ns(time.CLOCK_BOOTTIME);e2e=(emit_boot-exposure)/1e6;phase_latencies.append(e2e)
