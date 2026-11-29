@@ -6,7 +6,7 @@ from pathlib import Path
 def verified_assets(root):
     m=json.loads((root/'assets.lock.json').read_text())
     if m.get('schema')!=1:raise ValueError('Invalid asset lock')
-    required={'backbone-hvx.qhf','fusion-hvx.qhf','detector-hvx.qhf','original-decoder-weights.npz','contract.json','dsp/libhexagon_skel.so'}
+    required={'backbone-hvx.qhf','fusion-hvx.qhf','detector-hvx.qhf','original-decoder-weights.npz','contract.json','microgesture-hvx.qhf','mgv-head-weights.npz','mgv-contract.json','dsp/libhexagon_skel.so'}
     if not required<=set(m['files']):raise ValueError('Missing model asset entries')
     for name,item in m['files'].items():
         p=root/name
@@ -66,7 +66,7 @@ def run_backend(c,assets,run,logdir,stopped):
         for line in dsp.stdout:
             print(line,end='',flush=True)
             if 'stage=pipeline_ready ' in line:ready.set()
-            if ('stage=graph_execute_error ' in line or 'stage=detector_execute_error ' in line) and 'transport=0 code=1042 ' in line:
+            if any(marker in line for marker in ('stage=graph_execute_error ','stage=detector_execute_error ','stage=microgesture_execute_error ')) and 'transport=0 code=1042 ' in line:
                 fault1042.append(line.strip())
             if 'stage=module_close rc=0 loader_error=0' in line:module_closed.set()
             if 'stage=plugin_exit ' in line and ' live=0 errors=0' in line:clean_exit.set()

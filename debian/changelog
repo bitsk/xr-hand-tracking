@@ -1,3 +1,9 @@
+xr-hand-tracking (0.1.11) unstable; urgency=medium
+
+  * Require the original MGV30MG asset set and drive desktop pinch from learned start/end events.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 14:04:10 +0800
+
 xr-hand-tracking (0.1.10) unstable; urgency=medium
 
   * Preserve the measured camera clock bracket without an unsupported 5us

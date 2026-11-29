@@ -1,7 +1,7 @@
 # XR hand tracking
 
 独立的手追踪仓库，分别生成核心与可选 Quest 后端两个 Debian 源码包。当前可选 Quest DSP 后端复用原始
-DETV62、DPEV30MG backbone/fusion 权重，在 Hexagon 执行量化子图，
+DETV62、DPEV30MG backbone/fusion、MGV30MG 权重，在 Hexagon 执行原子图，
 ARM 执行原 FP32 头与几何解码。不使用 Mercury。
 
 原模型的 `valid_multi_view` 支持每手单目/双目独立选择。只有一个真实相机
@@ -15,8 +15,16 @@ ARM 执行原 FP32 头与几何解码。不使用 Mercury。
 `hand_existence > 0.5`；指尖低置信度不能单独否决整手。原默认指尖阈值
 0.035、局部阈值 -0.29、可靠姿态阈值 0.1；`frames.jsonl` 保留各分数、
 校准 sigma 与视图数量。不再用额外的“80% 关节点在检测框内”或所有指尖
-3 厘米至 2.5 米深度门槛否决整手。在线配置覆盖、置信度平滑与 MGV30MG
-时序手势模型尚未完整移植；捏合/抓握仍是下文说明的几何交互策略。
+3 厘米至 2.5 米深度门槛否决整手。公共 DPE 输出沿原版转换：负数为 -1，低于 0.5 的非负分数为负零，
+大于 1 截断；`smoothed_*` 在这个转换边界复制本帧分数，不添加猜测的 EMA。
+已知分支之后的应用级发布回调不据此宣称全部等价。
+
+MGV30MG 的 169 帧零填充历史包含原 DPE 前八个关节角和 128 维图像特征，
+不插帧或复制首帧。Hexagon 执行原 51 节点/342 常量图，ARM 使用原 64→8
+Linear 权重和 softmax。按原版 0.3333 阈值及重复事件抑制输出滑动、轻触、
+PinchStart/PinchEnd；不强制等满 169 帧。捏合起止驱动现有桌面的保持动作，
+源丢失独立释放每手；抓握仍使用几何弯曲分数。可选私有 HeuristicsDetector
+与应用级动作锁不是同一层，不能据此宣称整套 Quest 交互策略完全等价。
 
 `xr-device-io` / `xr-head-tracking` 保持唯一相机和 IMU 所有权。
 本服务只收匹配曝光阶段的只读 memfd，输出手姿态和手势，不打开相机。

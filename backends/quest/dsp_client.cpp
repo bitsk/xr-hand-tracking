@@ -329,6 +329,43 @@ struct DetectorGraph {
         return e;
     }
 };
+// Original MGV30MG outer graph: two NCHW float histories -> one float feature.
+// No requantization or temporal resampling occurs at this RPC boundary.
+struct MicrogestureGraph {
+    Module &m;uint32_t gid;
+    static constexpr uint32_t ja_bytes=2*8*169*4,image_bytes=2*128*169*4;
+    static constexpr uint32_t input_bytes=ja_bytes+image_bytes,output_bytes=2*64*4;
+    Buffers in,out;
+    explicit MicrogestureGraph(Module &module):m(module),gid(module.graph) {
+        Bytes meta=words({2,8,1,169,0,0,0,0,4,3,padded(ja_bytes)});
+        Bytes second=words({2,128,1,169,0,0,0,0,4,3,padded(image_bytes)});
+        meta.insert(meta.end(),second.begin(),second.end());
+        in={words({56,gid,2,1,uint32_t(module.policy.priority),uint32_t(module.policy.threads),0,0}),meta,
+            Bytes(padded(ja_bytes)),Bytes(padded(image_bytes)),words({padded(output_bytes)})};
+        out={Bytes(8),Bytes(40),Bytes(padded(output_bytes))};
+    }
+    Execution execute(const Bytes &data) {
+        if(data.size()!=input_bytes)throw std::runtime_error("microgesture input payload length");
+        std::copy(data.begin(),data.begin()+ja_bytes,in[2].begin());
+        std::copy(data.begin()+ja_bytes,data.end(),in[3].begin());
+        for(auto &b:out)std::fill(b.begin(),b.end(),0xa5);
+        Execution e;e.start_ns=monotonic_ns();double raw=now_ms();
+        int rc=invoke(m.fd,m.handle,31,in,out);e.rpc_ms=now_ms()-raw;e.end_ns=monotonic_ns();
+        if(rc||at(out[0],0)) {
+            std::fprintf(stderr,"stage=microgesture_execute_error graph=%u transport=%d code=%u node=%u\n",gid,rc,at(out[0],0),at(out[0],4));
+            m.save_failed_input(gid,data);m.dump_log();throw std::runtime_error("microgesture graph execution failed");
+        }
+        const uint32_t shape[]={2,64,1,1};
+        if(at(out[1],32)!=4)throw std::runtime_error("microgesture output rank");
+        for(unsigned j=0;j<4;++j)if(at(out[1],4*j)!=shape[j])throw std::runtime_error("microgesture output shape");
+        e.data=slice(out[2],0,output_bytes);
+        for(unsigned j=0;j<output_bytes;j+=4) {
+            float value;std::memcpy(&value,e.data.data()+j,4);
+            if(!std::isfinite(value))throw std::runtime_error("nonfinite microgesture feature");
+        }
+        return e;
+    }
+};
 struct Descriptor {
     int fd=-1;
     explicit Descriptor(int value):fd(value) {}
@@ -371,7 +408,7 @@ static unsigned env_timeout() {
     if(*end||n<100||n>300000)throw std::runtime_error("idle timeout range");
     return unsigned(n);
 }
-static void serve(Graph &backbone,Graph &fusion,const std::string &path,DetectorGraph *detector=nullptr) {
+static void serve(Graph &backbone,Graph &fusion,const std::string &path,DetectorGraph *detector,MicrogestureGraph &microgesture) {
     if(path.empty()||path.size()>=sizeof(sockaddr_un::sun_path)||path[0]!='/') throw std::runtime_error("absolute socket path required");
     struct stat old{};if(lstat(path.c_str(),&old)==0)throw std::runtime_error("socket path already exists");
     if(errno!=ENOENT)throw std::runtime_error("socket path inspection");
@@ -379,7 +416,7 @@ static void serve(Graph &backbone,Graph &fusion,const std::string &path,Detector
     sockaddr_un address{};address.sun_family=AF_UNIX;std::strcpy(address.sun_path,path.c_str());
     if(bind(listener.fd,reinterpret_cast<sockaddr*>(&address),sizeof(address)))throw std::runtime_error("socket bind");
     SocketPath cleanup{path};if(chmod(path.c_str(),0600)||listen(listener.fd,1))throw std::runtime_error("socket listen");
-    unsigned timeout=env_timeout();std::printf("stage=pipeline_ready socket=%s backbone_graph=%u fusion_graph=%u detector_graph=%u cpu_fallback=0\n",path.c_str(),backbone.gid,fusion.gid,detector?detector->gid:0);
+    unsigned timeout=env_timeout();std::printf("stage=pipeline_ready socket=%s backbone_graph=%u fusion_graph=%u detector_graph=%u microgesture_graph=%u cpu_fallback=0\n",path.c_str(),backbone.gid,fusion.gid,detector?detector->gid:0,microgesture.gid);
     bool stop=false;uint64_t requests=0;
     while(!stop) {
         if(!readable(listener.fd,timeout))throw std::runtime_error("waiting client timeout");
@@ -390,12 +427,12 @@ static void serve(Graph &backbone,Graph &fusion,const std::string &path,Detector
             uint64_t received=monotonic_ns();
             if(std::memcmp(header.data(),"QDP1",4))throw std::runtime_error("request magic");
             uint32_t op=at(header,4),size=at(header,24);uint64_t sequence=at64(header,8),exposure=at64(header,16);
-            if(at(header,28)||op>3||(op==0&&size)||(op==1&&size!=backbone.input_bytes)||(op==2&&size!=fusion.input_bytes)||(op==3&&size!=DetectorGraph::input_bytes))throw std::runtime_error("request contract");
+            if(at(header,28)||op>4||(op==0&&size)||(op==1&&size!=backbone.input_bytes)||(op==2&&size!=fusion.input_bytes)||(op==3&&size!=DetectorGraph::input_bytes)||(op==4&&size!=MicrogestureGraph::input_bytes))throw std::runtime_error("request contract");
             if(op==3&&!detector)throw std::runtime_error("detector stage was not explicitly enabled");
             Bytes data(size);read_exact(connection.fd,data,timeout);
             Execution e;
             if(op==0)stop=true;
-            else {e=op==3?detector->execute(data):(op==1?backbone:fusion).execute(data);++requests;}
+            else {e=op==4?microgesture.execute(data):(op==3?detector->execute(data):(op==1?backbone:fusion).execute(data));++requests;}
             Bytes response{'Q','D','R','1'};word(response,op);word64(response,sequence);word64(response,exposure);word64(response,received);word64(response,e.start_ns);word64(response,e.end_ns);word64(response,monotonic_ns());word(response,0);word(response,uint32_t(e.data.size())+((op==1||op==2)?8:0));
             if(op==1||op==2) {
                 uint32_t lo,hi;std::memcpy(&lo,&e.min,4);std::memcpy(&hi,&e.max,4);word(response,lo);word(response,hi);
@@ -430,6 +467,8 @@ extern "C" int a081_qvr_client_main() {
             detector=std::make_unique<DetectorGraph>(m);
             std::printf("stage=detector_prepare_complete graph=%u rc=0\n",detector->gid);
         }
-        serve(backbone,fusion,path,detector.get());return 0;
+        m.init();m.build(load(std::string(bundle)+"/microgesture-hvx.qhf",1024*1024));
+        MicrogestureGraph microgesture(m);
+        serve(backbone,fusion,path,detector.get(),microgesture);return 0;
     }catch(const std::exception &e){std::fprintf(stderr,"stage=pipeline_failed detail=%s\n",e.what());return 1;}
 }

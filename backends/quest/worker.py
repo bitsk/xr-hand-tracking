@@ -14,13 +14,15 @@ import numpy as np
 from camera import Calibration,FrameReceiver,prepare_crops,model_camera_geometry,rigid_inverse
 from pipeline_client import PipelineClient
 from decoder import DPEHostStages,model_geometry,prepare_temporal_memory,recover_world_wrist
+from microgesture import Microgesture
+from confidence_policy import convert_confidence
 
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--camera-exposure-profile',choices=('kernel-phase2','vr700-fixed-controls-v1'),default='kernel-phase2')
 p.add_argument('--assets',type=Path,required=True);p.add_argument('--state-socket',required=True);p.add_argument('--camera-socket',default='/run/quest-hand-camera/input.sock');p.add_argument('--calibration',required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--frames',type=int,default=300);p.add_argument('--seconds',type=float,default=60);p.add_argument('--detector-period',type=float,default=1.0);p.add_argument('--detect-threshold',type=float,default=.6);p.add_argument('--exist-threshold',type=float,default=.5);p.add_argument('--save-every',type=int,default=30);p.add_argument('--roi-file',type=Path,help='Observed human-annotated initializer; never represents automatic detection');p.add_argument('--exercise-inactive',action='store_true',help='Exercise both DSP stages on real pixels when no hand is detected; all inactive slots remain invalid');p.add_argument('--compute-only',action='store_true',help='Fixed ROIs on current real camera pixels; always invalid, no tracking claim');a=p.parse_args()
 assert 0<=a.frames<=10000 and 0<=a.seconds<=3600 and a.detector_period>0 and a.save_every>=0
 assert not a.compute_only or a.roi_file,'Compute-only requires explicit fixed source windows'
-a.output.mkdir(parents=True,exist_ok=True);cal=Calibration.load(a.calibration,rig_convention='rig-to-camera');host=DPEHostStages(a.assets);receiver=FrameReceiver(a.camera_socket,a.camera_exposure_profile)
+a.output.mkdir(parents=True,exist_ok=True);cal=Calibration.load(a.calibration,rig_convention='rig-to-camera');host=DPEHostStages(a.assets);microgestures=Microgesture(a.assets);receiver=FrameReceiver(a.camera_socket,a.camera_exposure_profile)
 manual_document=json.loads(a.roi_file.read_text()) if a.roi_file else None
 manual_rois=manual_document.get('rois') if isinstance(manual_document,dict) else manual_document
 if manual_rois is not None:
@@ -95,7 +97,7 @@ try:
    if f is None or (f.sequence==last_seq and f.producer_pid==last_producer):
     stale=(f is None and time.monotonic()-start>.25) or (f is not None and time.monotonic_ns()-f.received_monotonic_ns>250_000_000)
     if stale and not stale_emitted:
-     memory[:]=0;use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9;stale_emitted=True
+     memory[:]=0;microgestures.reset();use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9;stale_emitted=True
      log.write(json.dumps({'kind':'source_stale','sequence':last_seq,'producer_pid':last_producer,'monotonic_ns':time.monotonic_ns(),'hands':[{'hand':h,'valid':False,'reason':'source_stale'} for h in [0,1]]})+'\n');log.flush()
     time.sleep(.002);continue
    stale_emitted=False
@@ -103,11 +105,11 @@ try:
    exposure=min(f.exposure_start_boottime_ns);exposure_mono=(frame_start+clock_end)//2-(now_boot-exposure)
    epoch_changed=last_producer is not None and (f.producer_pid!=last_producer or f.sequence<last_seq or last_exposure is None or not 0<exposure-last_exposure<250_000_000 or np.linalg.norm(f.world_from_body[:3,3]-last_world[:3,3])>1.0 or np.trace(f.world_from_body[:3,:3]@last_world[:3,:3].T)<1)
    if epoch_changed:
-    memory[:]=0;use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9
+    memory[:]=0;microgestures.reset();use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9
    last_seq=f.sequence;last_producer=f.producer_pid;last_exposure=exposure;last_world=f.world_from_body.copy()
    base={'sequence':f.sequence,'producer_pid':f.producer_pid,'history_reset':epoch_changed,'clock_bridge_bracket_ns':clock_end-frame_start,'source_frame_ids':f.source_frame_ids,'exposure_phase':f.exposure_phase,'camera_exposure_profile':f.exposure_profile,'exposure_start_boottime_ns':f.exposure_start_boottime_ns,'exposure_center_boottime_ns':f.exposure_center_boottime_ns,'head_pose_boottime_ns':f.head_pose_boottime_ns,'camera_clock_bracket_ns':f.camera_clock_bracket_ns,'source_received_monotonic_ns':f.received_monotonic_ns,'processing_start_monotonic_ns':frame_start,'stage':'candidate_only','calibration_optically_verified':False,'nimble_equivalence_verified':False,'private_confidence_policy_recovered':False,'physical_wearer_verified':False,'valid_until_boottime_ns':exposure+250_000_000}
    if not 0<=now_boot-exposure<=250_000_000:
-    memory[:]=0;use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9
+    memory[:]=0;microgestures.reset();use_memory[:]=False;active[:]=False;previous_e=None;landmarks=None;last_detection=-1e9
     base.update(hands=[{'hand':h,'valid':False,'reason':'stale_camera_group'} for h in [0,1]]);log.write(json.dumps(safe(base))+'\n');log.flush();continue
    detected_this_frame=False;current_detection=np.zeros(2,bool);detector_start=time.monotonic_ns()
    if manual_rois is not None and (detection is None or a.compute_only):
@@ -135,13 +137,14 @@ try:
    base['detected_hands']=current_detection if detected_this_frame else None;base['tracking_candidates']=active.copy();base['view_counts']=view_counts;base['valid_multi_view']=valid_multi_view;base['initializer']='automatic_DETV62' if manual_rois is None else 'human_observed_roi';base['manual_initializer']=manual_document if manual_rois is not None and count==0 else None
    base['inactive_computational_exercise']=bool(a.exercise_inactive and not active.any())
    if not active.any() and not a.exercise_inactive and manual_rois is None:
-    use_memory[:]=False;memory[:]=0;base.update(hands=[{'hand':h,'valid':False,'reason':'no_detection_or_tracked_crop'} for h in [0,1]])
+    use_memory[:]=False;memory[:]=0;microgestures.reset();base.update(hands=[{'hand':h,'valid':False,'reason':'no_detection_or_tracked_crop'} for h in [0,1]])
     emitted=time.clock_gettime_ns(time.CLOCK_BOOTTIME);base['exposure_to_status_ms']=(emitted-exposure)/1e6;log.write(json.dumps(safe(base))+'\n');log.flush();count+=1;continue
    try:
     crops,crop_records=prepare_crops(f,cal,rois);K,E=model_camera_geometry(f,cal,crop_records);g=model_geometry(K,E,previous_e,use_memory);mem=prepare_temporal_memory(memory,g);pre_end=time.monotonic_ns()
     back=dsp.backbone(crops,sequence=f.sequence,exposure_ns=exposure_mono);bridge_start=time.monotonic_ns();q,context=host.prepare_fusion(back.data,g['T_camera_image'],g['T_canonical_image']);bridge_end=time.monotonic_ns()
     fused=dsp.fusion(q,sequence=f.sequence,exposure_ns=exposure_mono);head_start=time.monotonic_ns();raw=host.finish(fused.data,context,g['T_camera0_canonical'],valid_multi_view,g['T_curFrame_prevFrame'],mem);decoded=host.decode(raw);wrist=recover_world_wrist(decoded['wrist_xfs'],g['T_world_left_camera0'],[False,True]);skinned=host.skin(decoded['joint_angles'],wrist,[False,True]);landmarks=skinned['landmarks'];head_end=time.monotonic_ns();memory=raw['rnn_mem_features'];previous_e=g['world_to_camera0'];hands=[]
     confidence=host.confidence(decoded,valid_multi_view,a.exist_threshold)
+    public_confidence=convert_confidence(confidence['hand_confidence'],confidence['finger_confidences'],threshold_output=True)
     for hand in [0,1]:
      reasons=['compute_only_no_hand_validation'] if a.compute_only else []
      if not active[hand] and manual_rois is None:reasons.append('no_detection_or_tracked_crop')
@@ -159,13 +162,18 @@ try:
      # an invented 80% landmark-in-box or fingertip depth-range threshold.
      # Quest publishes presence from existence, separately from finger quality.
      valid=not reasons;use_memory[hand]=valid;active[hand]=valid
-     hands.append({'hand':hand,'valid':valid,'validity_scope':'current image DPE existence gate; Quest compiled-default confidence, private smoothing unverified','reasons':reasons,'hand_existence':existence,'hand_confidence':confidence['hand_confidence'][hand],'finger_confidences':confidence['finger_confidences'][hand],'sigma_profile':confidence['sigma_profiles'][hand],'calibrated_uncertainty':confidence['calibrated_sigmas'][hand],'reliable_pose':confidence['reliable_pose'][hand],'all_fingers_confident':confidence['all_fingers_confident'][hand],'joint_limit_violations':int(np.sum((decoded['joint_angles'][hand]<host.w['joint_limits'][:,0])|(decoded['joint_angles'][hand]>host.w['joint_limits'][:,1]))),'encoder_visibility':visibility,'wrist_world':wrist[hand],'joint_angles':decoded['joint_angles'][hand],'landmarks_world_m':landmarks[hand],'landmark_order':skinned['landmark_order'],'uncertainty':decoded['landmark_uncertainty_sigmas'][hand],'reprojection':repro})
+     hands.append({'hand':hand,'valid':valid,'validity_scope':'current image DPE existence gate; Quest compiled-default confidence and native output conversion','reasons':reasons,'hand_existence':existence,'hand_confidence':public_confidence['hand_confidence'][hand],'finger_confidences':public_confidence['finger_confidences'][hand],'raw_hand_confidence':public_confidence['raw_hand_confidence'][hand],'raw_finger_confidences':public_confidence['raw_finger_confidences'][hand],'smoothed_hand_confidence':public_confidence['smoothed_hand_confidence'][hand],'smoothed_finger_confidences':public_confidence['smoothed_finger_confidences'][hand],'confidence_conversion':'native thresholded DPE output; smoothed fields copy this frame','sigma_profile':confidence['sigma_profiles'][hand],'calibrated_uncertainty':confidence['calibrated_sigmas'][hand],'reliable_pose':confidence['reliable_pose'][hand],'all_fingers_confident':confidence['all_fingers_confident'][hand],'joint_limit_violations':int(np.sum((decoded['joint_angles'][hand]<host.w['joint_limits'][:,0])|(decoded['joint_angles'][hand]>host.w['joint_limits'][:,1]))),'encoder_visibility':visibility,'wrist_world':wrist[hand],'joint_angles':decoded['joint_angles'][hand],'landmarks_world_m':landmarks[hand],'landmark_order':skinned['landmark_order'],'uncertainty':decoded['landmark_uncertainty_sigmas'][hand],'reprojection':repro})
+    mg_start=time.monotonic_ns();ja,image=microgestures.prepare(raw['joint_angles'],raw['mv_img_features'],active)
+    mg_result=dsp.microgesture(ja.tobytes()+image.tobytes(),sequence=f.sequence,exposure_ns=exposure_mono)
+    mg_items=microgestures.finish(np.frombuffer(mg_result.data,'<f4').reshape(2,64,1,1))
+    for hand in (0,1):hands[hand]['microgesture']=mg_items[hand]
+    base['microgesture']=dict(mg_result.telemetry(),host_and_rpc_ms=(time.monotonic_ns()-mg_start)/1e6,history_capacity=169)
     emit_boot=time.clock_gettime_ns(time.CLOCK_BOOTTIME);e2e=(emit_boot-exposure)/1e6;phase_latencies.append(e2e)
-    base.update(crop_records=crop_records,geometry_canonical_focal=g['canonical_focal_length'],geometry_focal_original_binary_verified=g['canonical_focal_original_binary_verified'],ftl_affine_direction_original_binary_verified=g['ftl_affine_direction_original_binary_verified'],private_nimble_numeric_equivalence=g['private_nimble_numeric_equivalence'],backbone=back.telemetry(),fusion=fused.telemetry(),hands=hands,timing={'geometry_preprocess_ms':(pre_end-geometry_start)/1e6,'detector_ms':base['detector_elapsed_ms'],'feature_bridge_ms':(bridge_end-bridge_start)/1e6,'host_neural_and_decode_ms':(head_end-head_start)/1e6,'exposure_to_decoded_output_ms':e2e,'processing_ms':(head_end-frame_start)/1e6,'decoded_boottime_ns':emit_boot,'clock_scope':'QCFT software exposure-start formula to CLOCK_BOOTTIME decode completion, not optical motion-to-photon'})
+    base.update(crop_records=crop_records,geometry_canonical_focal=g['canonical_focal_length'],geometry_focal_original_binary_verified=g['canonical_focal_original_binary_verified'],ftl_affine_direction_original_binary_verified=g['ftl_affine_direction_original_binary_verified'],private_nimble_numeric_equivalence=g['private_nimble_numeric_equivalence'],backbone=back.telemetry(),fusion=fused.telemetry(),hands=hands,timing={'geometry_preprocess_ms':(pre_end-geometry_start)/1e6,'detector_ms':base['detector_elapsed_ms'],'feature_bridge_ms':(bridge_end-bridge_start)/1e6,'host_neural_and_decode_ms':(head_end-head_start)/1e6,'exposure_to_decoded_output_ms':e2e,'processing_ms':(time.monotonic_ns()-frame_start)/1e6,'decoded_boottime_ns':emit_boot,'clock_scope':'QCFT software exposure-start formula to CLOCK_BOOTTIME decode completion, not optical motion-to-photon'})
     if a.save_every and count%a.save_every==0:
      (a.output/f'frame-{count:05d}.crops.u8').write_bytes(crops.tobytes());(a.output/f'frame-{count:05d}.backbone.u8').write_bytes(back.data);(a.output/f'frame-{count:05d}.fusion.u8').write_bytes(fused.data);np.savez_compressed(a.output/f'frame-{count:05d}.decoded.npz',**raw,landmarks=landmarks,wrist_world=wrist)
    except ValueError as ex:
-    active[:]=False;use_memory[:]=False;memory[:]=0;base.update(hands=[{'hand':h,'valid':False,'reason':str(ex)} for h in [0,1]])
+    active[:]=False;use_memory[:]=False;memory[:]=0;microgestures.reset();base.update(hands=[{'hand':h,'valid':False,'reason':str(ex)} for h in [0,1]])
    log.write(json.dumps(safe(base))+'\n');log.flush();
    if publication.tell()>2*1024*1024:publication.seek(0);publication.truncate()
    published=time.clock_gettime_ns(time.CLOCK_BOOTTIME);publication.write(json.dumps({'sequence':f.sequence,'producer_pid':f.producer_pid,'record_flushed_boottime_ns':published,'exposure_to_file_publication_ms':(published-exposure)/1e6,'boundary':'JSONL write+flush complete; no display or consumer receipt measured'})+'\n');publication.flush();print(json.dumps({'kind':'hand_candidate','frame':count,'sequence':f.sequence,'valid':[x.get('valid',False) for x in base['hands']],'exposure_to_output_ms':base.get('timing',{}).get('exposure_to_decoded_output_ms')}),flush=True);count+=1

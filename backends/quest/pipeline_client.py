@@ -20,6 +20,7 @@ STAGES={
     'backbone':{'op':1,'input_shape':(4,96,96,1),'output_shape':(4,4,4,60),'input_bytes':36864,'output_bytes':3840,'input_scale':1/255,'input_zero':0,'output_scale':0.008666601032018661,'output_zero':143},
     'detector':{'op':3,'input_shape':(4,1,480,640),'output_shapes':((4,2,2),(4,2),(4,2)),'input_bytes':1228800,'output_bytes':128,'input_order':'NCHW','output_dtype':'float32'},
     'fusion':{'op':2,'input_shape':(2,4,4,120),'output_shape':(2,4,4,60),'input_bytes':3840,'output_bytes':1920,'input_scale':0.006989060435444117,'input_zero':143,'output_scale':0.006207913625985384,'output_zero':110},
+    'microgesture':{'op':4,'input_shapes':((2,8,1,169),(2,128,1,169)),'output_shape':(2,64,1,1),'input_bytes':2*136*169*4,'output_bytes':512,'input_dtype':'float32','output_dtype':'float32'},
 }
 
 @dataclass(frozen=True)
@@ -81,10 +82,10 @@ class PipelineClient:
         if not op:
             if payload:raise RuntimeError('Shutdown returned an unexpected tensor')
             return None
-        name={1:'backbone',2:'fusion',3:'detector'}[op]
-        if op==3:
-            if len(payload)!=128:raise RuntimeError('Detector tensor length mismatch')
-            if not all(math.isfinite(x) for x in struct.unpack('<32f',payload)):raise RuntimeError('Nonfinite detector tensor')
+        name={1:'backbone',2:'fusion',3:'detector',4:'microgesture'}[op]
+        if op in (3,4):
+            if len(payload)!=STAGES[name]['output_bytes']:raise RuntimeError(f'{name} tensor length mismatch')
+            if not all(math.isfinite(x) for x in struct.unpack('<'+str(len(payload)//4)+'f',payload)):raise RuntimeError(f'Nonfinite {name} tensor')
             if not (received<=start<=end<=ready):raise RuntimeError('Stage timestamp order')
             return TensorResult(name,sequence,exposure_ns,received,start,end,ready,send_ns,client_received,None,None,payload)
         if len(payload)!=STAGES[name]['output_bytes']+8:raise RuntimeError('Stage tensor length mismatch')
@@ -101,6 +102,7 @@ class PipelineClient:
     def backbone(self,data,*,sequence,exposure_ns=0):return self.execute('backbone',data,sequence=sequence,exposure_ns=exposure_ns)
     def fusion(self,data,*,sequence,exposure_ns=0):return self.execute('fusion',data,sequence=sequence,exposure_ns=exposure_ns)
     def detector(self,data,*,sequence,exposure_ns=0):return self.execute('detector',data,sequence=sequence,exposure_ns=exposure_ns)
+    def microgesture(self,data,*,sequence,exposure_ns=0):return self.execute('microgesture',data,sequence=sequence,exposure_ns=exposure_ns)
     def shutdown(self):
         self._call(0,b'',0,0);self.close()
 

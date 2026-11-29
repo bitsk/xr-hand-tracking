@@ -118,7 +118,11 @@ class Publisher:
             item=next((x for x in record.get('hands',[]) if x.get('hand')==hand),{})
             try:
                 if not item.get('valid') or not exposure<=now<until:raise ValueError('Invalid or expired hand')
-                grip,aim,pinch,grab,lm=measure_hand(item['landmarks_world_m'],hand)
+                grip,aim,_geometric_pinch,grab,lm=measure_hand(item['landmarks_world_m'],hand)
+                # MGV30MG provides start/end events, not a continuous pressure.
+                # Publish the held system action through the existing trigger
+                # contract; geometric tip distance no longer initiates clicks.
+                pinch=float(bool(item['microgesture']['pinching']))
                 aim=self.aim_filters[hand].update(aim,pinch,exposure)
                 values=[pinch,grab]
                 for j,v in enumerate(values):self.latched[hand,j]=v>=(.35 if self.latched[hand,j] else .65)
