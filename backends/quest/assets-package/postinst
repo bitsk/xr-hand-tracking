@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    link=/var/lib/xr-hand-tracking/quest
+    target=/usr/lib/xr-hand-assets-quest
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+        mkdir -p /var/lib/xr-hand-tracking
+        ln -sT "$target" "$link"
+    elif [ "$(readlink "$link" || :)" != "$target" ]; then
+        echo "Keeping existing hand assets at $link; they take precedence over $target." >&2
+    fi
+fi

@@ -1,0 +1,10 @@
+Package: xr-hand-assets-quest
+Version: 1.0
+Architecture: arm64
+Section: non-free/misc
+Priority: optional
+Maintainer: bits <bigbits@hackx.cc>
+Depends: xr-hand-tracking (>= 0.1.11), xr-hand-backend-quest-dsp (>= 0.1.9)
+Description: Private optical hand tracking and gesture assets for the Quest DSP backend
+ DETV62 detector, DPEV30MG pose and MGV30MG temporal gesture model data,
+ host decoder weights and matching Hexagon libraries for local installation.

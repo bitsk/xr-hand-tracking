@@ -142,3 +142,13 @@ V66 内部日志曾报告 `NO VTCM` / `vtcm acquire error`。系统配置以
 处理，不重复执行或发布失败输出。该适配只支持代码中固定摘要的库版本；
 新增版本必须重新确认接口和数值。构建需要主机 LLVM 21 Hexagon 后端。
 资源与自动运行验证不代表实体手势或佩戴体验验收。
+
+MIX 发行镜像已安装手势服务与 Quest DSP 后端。持有配套私有模型包时，
+可在头显运行 `sudo apt install ./xr-hand-assets-quest_1.0_arm64.deb`。
+下次进入 openKylin 后在系统输入设置中开启手势。卸载用
+`sudo apt remove xr-hand-assets-quest`，下次启动时重新检测可用性。
+已有手工导入的模型目录优先，安装与卸载均保留该目录。
+
+维护者可将 `XR_HAND_ASSET_BUNDLE` 指向本地完整模型目录，通过
+`xr-build-components build --profile quest-hand-assets --only xr-hand-tracking --output PRIVATE_OUTPUT`
+生成独立 DEB。模型与 DSP 二进制按原权利人的条款私下提供。

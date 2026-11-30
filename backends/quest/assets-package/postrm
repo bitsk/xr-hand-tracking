@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove|purge)
+        link=/var/lib/xr-hand-tracking/quest
+        if [ "$(readlink "$link" || :)" = /usr/lib/xr-hand-assets-quest ]; then
+            rm -f -- "$link"
+        fi
+        ;;
+esac
