@@ -33,13 +33,17 @@ def main():
                         '--destination', assets], check=True)
         lock = assets / 'assets.lock.json'
         lock.write_text(json.dumps(json.loads(lock.read_text()), indent=2, sort_keys=True) + '\n')
-        for path in assets.rglob('*'):
-            path.chmod(0o755 if path.is_dir() else 0o644)
         control = source / 'backends/quest/assets-package'
         shutil.copytree(control, stage / 'DEBIAN')
         doc = stage / 'usr/share/doc/xr-hand-assets-quest'
         doc.mkdir(parents=True)
         shutil.copyfile(source / 'backends/quest/NOTICE', doc / 'copyright')
+        # A private build directory or checkout may use umask 077. Normalize
+        # package paths so installing the DEB preserves standard system access.
+        stage.chmod(0o755)
+        for path in stage.rglob('*'):
+            executable = path.parent == stage / 'DEBIAN' and path.name in ('postinst', 'postrm')
+            path.chmod(0o755 if path.is_dir() or executable else 0o644)
         # The data directory is private to the root-owned inference service.
         assets.chmod(0o700)
         env = dict(os.environ, SOURCE_DATE_EPOCH=os.environ.get('SOURCE_DATE_EPOCH', '0'))
