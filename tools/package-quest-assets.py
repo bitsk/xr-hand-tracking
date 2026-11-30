@@ -44,6 +44,10 @@ def main():
         for path in stage.rglob('*'):
             executable = path.parent == stage / 'DEBIAN' and path.name in ('postinst', 'postrm')
             path.chmod(0o755 if path.is_dir() or executable else 0o644)
+        installed_kib = sum((path.stat().st_size + 1023) // 1024 if path.is_file() else 1
+                            for path in (stage / 'usr').rglob('*')) + 1
+        with (stage / 'DEBIAN/control').open('a') as fields:
+            fields.write(f'Installed-Size: {installed_kib}\n')
         # The data directory is private to the root-owned inference service.
         assets.chmod(0o700)
         env = dict(os.environ, SOURCE_DATE_EPOCH=os.environ.get('SOURCE_DATE_EPOCH', '0'))
